@@ -21,18 +21,25 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
 	ctx := context.Background()
+	dbURL := getenv("DATABASE_URL", "postgres://postgres:pass@localhost:5432/shortener")
+	redisAddr := getenv("REDIS_ADDR", "localhost:6379")
+	serverAddr := getenv("SERVER_ADDR", ":8080")
 
 	// Database connection
-	dbpool, err := pgxpool.New(ctx,
-		"postgres://postgres:pass@localhost:5432/shortener")
+	dbpool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer dbpool.Close()
 
 	// Redis connection
 	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
+		Addr: redisAddr,
 	})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		log.Fatal(err)
+	}
+	defer rdb.Close()
 
 	// Dependency injection
 	repo := &repository.URLRepository{DB: dbpool}
@@ -47,13 +54,13 @@ func main() {
 	mux.HandleFunc("/", handler.RateLimit(handler.Redirect))
 
 	server := &http.Server{
-		Addr:    ":8080",
+		Addr:    serverAddr,
 		Handler: mux,
 	}
 
 	// Run server in goroutine
 	go func() {
-		log.Println("Server running on :8080")
+		log.Printf("Server running on %s", serverAddr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Listen error: %v", err)
 		}
@@ -74,9 +81,13 @@ func main() {
 		log.Printf("Server shutdown failed: %v", err)
 	}
 
-	// Close DB and Redis
-	dbpool.Close()
-	rdb.Close()
-
 	log.Println("Server exited properly")
+}
+
+func getenv(key, fallback string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	return value
 }

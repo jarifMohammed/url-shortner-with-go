@@ -30,12 +30,8 @@ PostgreSQL (Persistent Storage)
 ##  Tech Stack
 
 - Go
-- PostgreSQL
-- Redis
-- Docker
-- pgxpool
-- go-redis
-
+- Environment-based configuration with local defaults
+- Unit tests for service, handler, and Base62 generation
 ---
 
 ## 🔧 Setup
@@ -64,17 +60,24 @@ CREATE TABLE urls (
 ### 3. Run Application
 
 ```bash
-go run cmd/main.go
+Server runs on the address in `SERVER_ADDR`.
 ```
 
 Server runs on: `http://localhost:8080`
 
----
+  "short_url": "http://your-host:8080/abc123"
 
+
+The returned host matches the incoming request host, so it works behind proxies and in non-local environments.
 ##  API Endpoints
 
-### Create Short URL
 
+##  Testing
+
+Run the full test suite with:
+
+```bash
+go test ./...
 ```
 POST /shorten
 ```

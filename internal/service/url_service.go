@@ -2,15 +2,21 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 	"url-shortener/internal/model"
-	"url-shortener/internal/repository"
 	"url-shortener/pkg/base62"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type URLService struct {
-	Repo *repository.URLRepository
+	Repo URLStore
+}
+
+type URLStore interface {
+	Save(ctx context.Context, url *model.URL) error
+	FindByCode(ctx context.Context, code string) (*model.URL, error)
 }
 
 func (s *URLService) CreateShortURL(ctx context.Context, original string) (*model.URL, error) {
@@ -30,8 +36,8 @@ func (s *URLService) CreateShortURL(ctx context.Context, original string) (*mode
 			return urlObj, nil
 		}
 
-		// retry only if unique constraint violation
-		if !strings.Contains(err.Error(), "duplicate") {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
 			return nil, err
 		}
 	}
