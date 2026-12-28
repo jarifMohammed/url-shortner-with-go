@@ -14,9 +14,48 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
+// CacheClient abstracts Redis operations used by URLHandler for unit testing.
+type CacheClient interface {
+	Get(ctx context.Context, key string) (string, error)
+	Set(ctx context.Context, key string, value string, ttl time.Duration) error
+	Incr(ctx context.Context, key string) (int64, error)
+	Expire(ctx context.Context, key string, ttl time.Duration) error
+}
+
+type redisCache struct {
+	client *redis.Client
+}
+
+func (c redisCache) Get(ctx context.Context, key string) (string, error) {
+	return c.client.Get(ctx, key).Result()
+}
+
+func (c redisCache) Set(ctx context.Context, key string, value string, ttl time.Duration) error {
+	return c.client.Set(ctx, key, value, ttl).Err()
+}
+
+func (c redisCache) Incr(ctx context.Context, key string) (int64, error) {
+	return c.client.Incr(ctx, key).Result()
+}
+
+func (c redisCache) Expire(ctx context.Context, key string, ttl time.Duration) error {
+	return c.client.Expire(ctx, key, ttl).Err()
+}
+
 type URLHandler struct {
 	Service URLService
 	Redis   *redis.Client
+	Cache   CacheClient
+}
+
+func (h *URLHandler) cache() CacheClient {
+	if h.Cache != nil {
+		return h.Cache
+	}
+	if h.Redis != nil {
+		return redisCache{client: h.Redis}
+	}
+	return nil
 }
 
 type URLService interface {
@@ -25,12 +64,18 @@ type URLService interface {
 }
 
 func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
 	var body struct {
 		URL string `json:"url"`
 	}
 
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
@@ -40,9 +85,8 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate URL format
 	parsedURL, err := url.ParseRequestURI(body.URL)
-	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 		http.Error(w, "Invalid URL format", http.StatusBadRequest)
 		return
 	}
@@ -55,7 +99,7 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	baseURL := requestBaseURL(r)
-	json.NewEncoder(w).Encode(map[string]string{
+	_ = json.NewEncoder(w).Encode(map[string]string{
 		"short_url": baseURL + "/" + urlObj.ShortCode,
 	})
 }
@@ -63,38 +107,45 @@ func (h *URLHandler) Shorten(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimPrefix(r.URL.Path, "/")
 	ctx := r.Context()
+	cache := h.cache()
 
-	// 1 Check Redis
-	cached, err := h.Redis.Get(ctx, code).Result()
-	if err == nil {
-		log.Printf("CACHE HIT: %s", code)
-
-		http.Redirect(w, r, cached, http.StatusFound)
-		return
+	if cache != nil {
+		cached, err := cache.Get(ctx, code)
+		if err == nil {
+			log.Printf("CACHE HIT: %s", code)
+			http.Redirect(w, r, cached, http.StatusFound)
+			return
+		}
 	}
+
 	log.Printf("cache miss: %s", code)
-	//  Fetch from DB
-	url, err := h.Service.GetOriginalURL(ctx, code)
+	urlObj, err := h.Service.GetOriginalURL(ctx, code)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	// 3️⃣ Cache in Redis
-	if err := h.Redis.Set(ctx, code, url.OriginalURL, 10*time.Minute).Err(); err != nil {
-		log.Printf("cache write failed for %s: %v", code, err)
+	if cache != nil {
+		if err := cache.Set(ctx, code, urlObj.OriginalURL, 10*time.Minute); err != nil {
+			log.Printf("cache write failed for %s: %v", code, err)
+		}
 	}
 
-	http.Redirect(w, r, url.OriginalURL, http.StatusFound)
+	http.Redirect(w, r, urlObj.OriginalURL, http.StatusFound)
 }
+
 func (h *URLHandler) RateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
 
 		ctx := r.Context()
+		cache := h.cache()
 
 		key := "rate:" + ip
-		count, err := h.Redis.Incr(ctx, key).Result()
+		count, err := cache.Incr(ctx, key)
 		if err != nil {
 			log.Printf("rate limit counter failed for %s: %v", ip, err)
 			http.Error(w, "rate limit unavailable", http.StatusServiceUnavailable)
@@ -102,13 +153,13 @@ func (h *URLHandler) RateLimit(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		if count == 1 {
-			if err := h.Redis.Expire(ctx, key, time.Minute).Err(); err != nil {
+			if err := cache.Expire(ctx, key, time.Minute); err != nil {
 				log.Printf("rate limit expiry failed for %s: %v", ip, err)
 			}
 		}
 
 		if count > 10 {
-			http.Error(w, "Too many requests", 429)
+			http.Error(w, "Too many requests", http.StatusTooManyRequests)
 			return
 		}
 

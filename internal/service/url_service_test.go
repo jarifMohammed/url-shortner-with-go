@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"url-shortener/internal/model"
@@ -63,6 +64,37 @@ func TestCreateShortURLRetriesOnDuplicateKey(t *testing.T) {
 	}
 }
 
+func TestCreateShortURLFailsAfterMaxDuplicateRetries(t *testing.T) {
+	t.Parallel()
+
+	dup := &pgconn.PgError{Code: "23505"}
+	repo := &fakeStore{saveErrs: []error{dup, dup, dup, dup, dup}}
+	svc := &URLService{Repo: repo}
+
+	if _, err := svc.CreateShortURL(context.Background(), "https://example.com"); err == nil {
+		t.Fatal("expected error after exhausting retries, got nil")
+	}
+	if repo.saveCalls != 5 {
+		t.Fatalf("expected 5 save attempts, got %d", repo.saveCalls)
+	}
+}
+
+func TestCreateShortURLDoesNotRetryOnNonUniqueError(t *testing.T) {
+	t.Parallel()
+
+	dbErr := errors.New("connection refused")
+	repo := &fakeStore{saveErrs: []error{dbErr}}
+	svc := &URLService{Repo: repo}
+
+	_, err := svc.CreateShortURL(context.Background(), "https://example.com")
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("expected %v, got %v", dbErr, err)
+	}
+	if repo.saveCalls != 1 {
+		t.Fatalf("expected 1 save attempt, got %d", repo.saveCalls)
+	}
+}
+
 func TestGetOriginalURLDelegatesToStore(t *testing.T) {
 	t.Parallel()
 
@@ -77,5 +109,17 @@ func TestGetOriginalURLDelegatesToStore(t *testing.T) {
 
 	if got != want {
 		t.Fatalf("expected %v, got %v", want, got)
+	}
+}
+
+func TestGetOriginalURLPropagatesError(t *testing.T) {
+	t.Parallel()
+
+	notFound := errors.New("no rows")
+	repo := &fakeStore{findErr: notFound}
+	svc := &URLService{Repo: repo}
+
+	if _, err := svc.GetOriginalURL(context.Background(), "missing"); !errors.Is(err, notFound) {
+		t.Fatalf("expected %v, got %v", notFound, err)
 	}
 }
