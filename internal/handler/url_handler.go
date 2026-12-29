@@ -14,12 +14,23 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
+const rateLimitWindowSeconds = 60
+
+// Atomic fixed-window counter: prevents permanent IP lockout if the process
+// crashes between INCR and EXPIRE.
+const rateLimitLua = `
+local count = redis.call("INCR", KEYS[1])
+if count == 1 then
+  redis.call("EXPIRE", KEYS[1], ARGV[1])
+end
+return count
+`
+
 // CacheClient abstracts Redis operations used by URLHandler for unit testing.
 type CacheClient interface {
 	Get(ctx context.Context, key string) (string, error)
 	Set(ctx context.Context, key string, value string, ttl time.Duration) error
-	Incr(ctx context.Context, key string) (int64, error)
-	Expire(ctx context.Context, key string, ttl time.Duration) error
+	IncrWithExpiry(ctx context.Context, key string, windowSeconds int) (int64, error)
 }
 
 type redisCache struct {
@@ -34,18 +45,15 @@ func (c redisCache) Set(ctx context.Context, key string, value string, ttl time.
 	return c.client.Set(ctx, key, value, ttl).Err()
 }
 
-func (c redisCache) Incr(ctx context.Context, key string) (int64, error) {
-	return c.client.Incr(ctx, key).Result()
-}
-
-func (c redisCache) Expire(ctx context.Context, key string, ttl time.Duration) error {
-	return c.client.Expire(ctx, key, ttl).Err()
+func (c redisCache) IncrWithExpiry(ctx context.Context, key string, windowSeconds int) (int64, error) {
+	return c.client.Eval(ctx, rateLimitLua, []string{key}, windowSeconds).Int64()
 }
 
 type URLHandler struct {
-	Service URLService
-	Redis   *redis.Client
-	Cache   CacheClient
+	Service    URLService
+	Redis      *redis.Client
+	Cache      CacheClient
+	TrustProxy bool
 }
 
 func (h *URLHandler) cache() CacheClient {
@@ -134,28 +142,34 @@ func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, urlObj.OriginalURL, http.StatusFound)
 }
 
+func (h *URLHandler) clientIP(r *http.Request) string {
+	if h.TrustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
+				return strings.TrimSpace(first)
+			}
+		}
+	}
+
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
 func (h *URLHandler) RateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
-		}
-
+		ip := h.clientIP(r)
 		ctx := r.Context()
 		cache := h.cache()
 
 		key := "rate:" + ip
-		count, err := cache.Incr(ctx, key)
+		count, err := cache.IncrWithExpiry(ctx, key, rateLimitWindowSeconds)
 		if err != nil {
 			log.Printf("rate limit counter failed for %s: %v", ip, err)
 			http.Error(w, "rate limit unavailable", http.StatusServiceUnavailable)
 			return
-		}
-
-		if count == 1 {
-			if err := cache.Expire(ctx, key, time.Minute); err != nil {
-				log.Printf("rate limit expiry failed for %s: %v", ip, err)
-			}
 		}
 
 		if count > 10 {

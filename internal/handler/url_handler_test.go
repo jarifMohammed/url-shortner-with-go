@@ -37,16 +37,17 @@ func (f *fakeURLService) GetOriginalURL(_ context.Context, code string) (*model.
 }
 
 type fakeCache struct {
-	values      map[string]string
-	getErr      error
-	setCalled   bool
-	setKey      string
-	setVal      string
-	setTTL      time.Duration
-	incrResult  int64
-	incrErr     error
-	expireKey   string
-	expireCalls int
+	values     map[string]string
+	getErr     error
+	setCalled  bool
+	setKey     string
+	setVal     string
+	setTTL     time.Duration
+	incrResult int64
+	incrErr    error
+	lastKey    string
+	lastWindow int
+	incrCalls  int
 }
 
 func (c *fakeCache) Get(_ context.Context, key string) (string, error) {
@@ -68,17 +69,14 @@ func (c *fakeCache) Set(_ context.Context, key string, value string, ttl time.Du
 	return nil
 }
 
-func (c *fakeCache) Incr(_ context.Context, _ string) (int64, error) {
+func (c *fakeCache) IncrWithExpiry(_ context.Context, key string, windowSeconds int) (int64, error) {
+	c.incrCalls++
+	c.lastKey = key
+	c.lastWindow = windowSeconds
 	if c.incrErr != nil {
 		return 0, c.incrErr
 	}
 	return c.incrResult, nil
-}
-
-func (c *fakeCache) Expire(_ context.Context, key string, _ time.Duration) error {
-	c.expireCalls++
-	c.expireKey = key
-	return nil
 }
 
 func TestShortenReturnsHostBasedURL(t *testing.T) {
@@ -210,7 +208,7 @@ func TestRedirect(t *testing.T) {
 func TestRateLimit(t *testing.T) {
 	t.Parallel()
 
-	t.Run("sets expiry on first request and allows within limit", func(t *testing.T) {
+	t.Run("uses atomic increment-with-expiry and allows requests within limit", func(t *testing.T) {
 		t.Parallel()
 		cache := &fakeCache{incrResult: 1}
 		h := &URLHandler{Cache: cache}
@@ -223,6 +221,7 @@ func TestRateLimit(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodGet, "/abc", nil)
 		req.RemoteAddr = "203.0.113.10:54321"
+		req.Header.Set("X-Forwarded-For", "198.51.100.7") // must be ignored when TrustProxy is false
 		rec := httptest.NewRecorder()
 
 		handler(rec, req)
@@ -230,8 +229,29 @@ func TestRateLimit(t *testing.T) {
 		if !called || rec.Code != http.StatusOK {
 			t.Fatalf("expected request to proceed, called=%v code=%d", called, rec.Code)
 		}
-		if cache.expireCalls != 1 || cache.expireKey != "rate:203.0.113.10" {
-			t.Fatalf("expected expiry set on rate:203.0.113.10, got calls=%d key=%q", cache.expireCalls, cache.expireKey)
+		if cache.incrCalls != 1 || cache.lastKey != "rate:203.0.113.10" || cache.lastWindow != 60 {
+			t.Fatalf("unexpected atomic rate limit call: calls=%d key=%q window=%d", cache.incrCalls, cache.lastKey, cache.lastWindow)
+		}
+	})
+
+	t.Run("reads leftmost X-Forwarded-For IP when TrustProxy is enabled", func(t *testing.T) {
+		t.Parallel()
+		cache := &fakeCache{incrResult: 2}
+		h := &URLHandler{Cache: cache, TrustProxy: true}
+
+		handler := h.RateLimit(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/abc", nil)
+		req.RemoteAddr = "10.0.0.1:4444"
+		req.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+		rec := httptest.NewRecorder()
+
+		handler(rec, req)
+
+		if cache.lastKey != "rate:198.51.100.7" {
+			t.Fatalf("expected client IP from X-Forwarded-For, got %q", cache.lastKey)
 		}
 	})
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +18,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:         addr,
+		Handler:      h,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
@@ -24,6 +35,7 @@ func main() {
 	dbURL := getenv("DATABASE_URL", "postgres://postgres:pass@localhost:5432/shortener")
 	redisAddr := getenv("REDIS_ADDR", "localhost:6379")
 	serverAddr := getenv("SERVER_ADDR", ":8080")
+	trustProxy := strings.EqualFold(os.Getenv("TRUST_PROXY"), "true")
 
 	// Database connection
 	dbpool, err := pgxpool.New(ctx, dbURL)
@@ -43,20 +55,18 @@ func main() {
 
 	// Dependency injection
 	repo := &repository.URLRepository{DB: dbpool}
-	service := &service.URLService{Repo: repo}
-	handler := &handler.URLHandler{
-		Service: service,
-		Redis:   rdb,
+	svc := &service.URLService{Repo: repo}
+	h := &handler.URLHandler{
+		Service:    svc,
+		Redis:      rdb,
+		TrustProxy: trustProxy,
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/shorten", handler.RateLimit(handler.Shorten))
-	mux.HandleFunc("/", handler.RateLimit(handler.Redirect))
+	mux.HandleFunc("/shorten", h.RateLimit(h.Shorten))
+	mux.HandleFunc("/", h.RateLimit(h.Redirect))
 
-	server := &http.Server{
-		Addr:    serverAddr,
-		Handler: mux,
-	}
+	server := newHTTPServer(serverAddr, mux)
 
 	// Run server in goroutine
 	go func() {
